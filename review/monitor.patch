@@ -1,0 +1,427 @@
+--- a/Core/Src/main.c
++++ b/Core/Src/main.c
+@@ -119,8 +119,8 @@
+ uint8_t pms5003_rx_byte;  // holds 1 byte received from PMS5003
+ 
+ /* --- SGP30 status flag (FILE SCOPE) --- */
+-static uint32_t sgp30_seconds = 0;
+-static uint8_t sgp30_ready = 0;
++static uint8_t sgp30_ready, pm_valid, sample_valid;
++static TickType_t sample_tick;
+ 
+ 
+ /* USER CODE END PV */
+@@ -400,7 +400,8 @@
+ 	  Error_Handler();
+   }*/
+ 
+-  xTaskCreate(LCDDisplay, "LCD", 768, NULL, 1, NULL);
++  if (xTaskCreate(LCDDisplay, "LCD", 768, NULL, 1, NULL) != pdPASS)
++      Error_Handler();
+ 
+ 
+   /*flag_serial = xTaskCreate(SerialMonitorTask, "SerialMonitorTask", configMINIMAL_STACK_SIZE * 3, NULL, 1, NULL);
+@@ -1489,7 +1490,7 @@
+ 
+ static float Read_HTS221_Temperature() {
+ 	int16_t T0_out, T1_out, T_out;
+-	    int16_t T0_degC, T1_degC;
++    float T0_degC, T1_degC;
+ 	    uint8_t buffer[4], reg_val;
+ 	    float temperature = 0.0f;
+ 
+@@ -1507,8 +1508,8 @@
+ 	        	        }
+ 	        uint16_t T0_degC_x8_u16 = (((uint16_t)(reg_val & 0x03)) << 8) | ((uint16_t)buffer[0]);
+ 	        uint16_t T1_degC_x8_u16 = (((uint16_t)(reg_val & 0x0C)) << 6) | ((uint16_t)buffer[1]);
+-	        T0_degC = T0_degC_x8_u16 >> 3; // Divide by 8
+-	        T1_degC = T1_degC_x8_u16 >> 3; // Divide by 8
++	        T0_degC = T0_degC_x8_u16 / 8.0f; // Divide by 8
++	        T1_degC = T1_degC_x8_u16 / 8.0f; // Divide by 8
+ 
+ 	        // 2. Read calibration data (T0_out and T1_out)
+ 	        if(HAL_I2C_Mem_Read(&hi2c2, HTS221_ADDR, 0x3C | 0x80, I2C_MEMADD_SIZE_8BIT, buffer, 4, I2C_TIMEOUT_MS)!=HAL_OK)
+@@ -1526,6 +1527,7 @@
+ 	        T_out = (((int16_t)buffer[1]) << 8) | (int16_t)buffer[0];
+ 
+ 	        // 4. Linear interpolation (Datasheet TN1218 formula)
++            if (T1_out == T0_out) return NAN;
+ 	        temperature = (float)(T_out - T0_out) * (float)(T1_degC - T0_degC) / (float)(T1_out - T0_out) + (float)T0_degC;
+ 
+ 	    return temperature;
+@@ -1539,24 +1541,25 @@
+     int16_t H_OUT;
+ 
+     // 1. Read H0_rH_x2 and H1_rH_x2
+-    HAL_I2C_Mem_Read(&hi2c2, HTS221_ADDR, 0x30, I2C_MEMADD_SIZE_8BIT, &H0_x2, 1, 10);
+-    HAL_I2C_Mem_Read(&hi2c2, HTS221_ADDR, 0x31, I2C_MEMADD_SIZE_8BIT, &H1_x2, 1, 10);
++    if (HAL_I2C_Mem_Read(&hi2c2, HTS221_ADDR, 0x30, I2C_MEMADD_SIZE_8BIT, &H0_x2, 1, 10) != HAL_OK) return NAN;
++    if (HAL_I2C_Mem_Read(&hi2c2, HTS221_ADDR, 0x31, I2C_MEMADD_SIZE_8BIT, &H1_x2, 1, 10) != HAL_OK) return NAN;
+ 
+     float H0_rH = H0_x2 / 2.0f;
+     float H1_rH = H1_x2 / 2.0f;
+ 
+     // 2. Read calibration output values
+-    HAL_I2C_Mem_Read(&hi2c2, HTS221_ADDR, 0x36 | 0x80, I2C_MEMADD_SIZE_8BIT, buffer, 2, 10);
++    if (HAL_I2C_Mem_Read(&hi2c2, HTS221_ADDR, 0x36 | 0x80, I2C_MEMADD_SIZE_8BIT, buffer, 2, 10) != HAL_OK) return NAN;
+     H0_T0_OUT = (int16_t)((buffer[1] << 8) | buffer[0]);
+ 
+-    HAL_I2C_Mem_Read(&hi2c2, HTS221_ADDR, 0x3A | 0x80, I2C_MEMADD_SIZE_8BIT, buffer, 2, 10);
++    if (HAL_I2C_Mem_Read(&hi2c2, HTS221_ADDR, 0x3A | 0x80, I2C_MEMADD_SIZE_8BIT, buffer, 2, 10) != HAL_OK) return NAN;
+     H1_T0_OUT = (int16_t)((buffer[1] << 8) | buffer[0]);
+ 
+     // 3. Read current humidity output
+-    HAL_I2C_Mem_Read(&hi2c2, HTS221_ADDR, 0x28 | 0x80, I2C_MEMADD_SIZE_8BIT, buffer, 2, 10);
++    if (HAL_I2C_Mem_Read(&hi2c2, HTS221_ADDR, 0x28 | 0x80, I2C_MEMADD_SIZE_8BIT, buffer, 2, 10) != HAL_OK) return NAN;
+     H_OUT = (int16_t)((buffer[1] << 8) | buffer[0]);
+ 
+     // 4. Linear interpolation
++    if (H1_T0_OUT == H0_T0_OUT) return NAN;
+     float humidity = (H_OUT - H0_T0_OUT) *
+                      (H1_rH - H0_rH) /
+                      (H1_T0_OUT - H0_T0_OUT) +
+@@ -1625,7 +1628,7 @@
+ 	        return NAN;
+ 	    }
+ 	    raw = (int32_t)((buffer[2] << 16) | (buffer[1] << 8) | buffer[0]);
+-	    raw = (raw << 8) >> 8;   // sign extend
++        if (raw & 0x800000) raw -= 0x1000000;
+ 
+ 	    return raw / 4096.0f;
+ 
+@@ -1663,6 +1666,7 @@
+ 
+ static uint16_t AQI_PM25(float pm25)
+ {
++    if (pm25 >= 150.0f) return 200;
+     if (pm25 <= 12.0f)
+         return AQI_Linear(pm25, 0, 12, 0, 50);
+     else if (pm25 <= 35.4f)
+@@ -1721,9 +1725,9 @@
+ 
+ static void SensorReadTask(void * parameter)
+ {
+-	    // One-time init
+-	    if (xSemaphoreTake(sensorDataMutex, portMAX_DELAY) == pdTRUE)
+-	    {
++    uint8_t gas_init_ok, pm_init_ok;
++    // Only this task owns the sensor buses.
++    {
+ 	    	//uint8_t product_type = 0;
+ 	    	//uint8_t product_version = 0;
+ 	    	//uint8_t rx;
+@@ -1740,15 +1744,16 @@
+ 	        pms.PMS_huart = &huart4;          // UART4 is correct
+ 	        pms.PMS_MODE  = PMS_MODE_ACTIVE;
+ 
+-	        if (PMS_Init(&pms) == PMS_OK)
++        pm_init_ok = PMS_Init(&pms) == PMS_OK;
++        if (pm_init_ok)
+ 	        {
+ 	            HAL_UART_Transmit(&huart1,
+-	                (uint8_t*)"PMS initialization success\r\n", 13, 100);
++	                (uint8_t*)"PMS initialization success\r\n", 28, 100);
+ 	        }
+ 	        else
+ 	        {
+ 	            HAL_UART_Transmit(&huart1,
+-	                (uint8_t*)"PMS initialization FAILED\r\n", 17, 100);
++	                (uint8_t*)"PMS initialization FAILED\r\n", 27, 100);
+ 	        }
+ 
+ 
+@@ -1782,15 +1787,8 @@
+ 	        HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);*/
+ 	        /* ---------- END METHOD 3 ---------- */
+ 
+-	        if (sgp30_init(&sgp30_handle) != 0)
+-	        {
+-	            // SGP30 init failed
+-	        }
+-
+-	        if (sgp30_iaq_init(&sgp30_handle) != 0)
+-	        {
+-	            // IAQ init failed
+-	        }
++        gas_init_ok = sgp30_init(&sgp30_handle) == 0 &&
++                      sgp30_iaq_init(&sgp30_handle) == 0;
+ 
+ 	        /*if (sgp30_get_feature_set(&sgp30_handle,
+ 	                                  &product_type,
+@@ -1813,124 +1811,56 @@
+ 	                26,
+ 	                100);
+ 	        }*/
+-	        xSemaphoreGive(sensorDataMutex);
+-	    }
+-
+-	    for (;;)
+-	    {
+-	        float t = NAN, h = NAN, p = NAN;
+-	        uint16_t tvoc = 0, co2 = 0;
+-
+-
+-	        /*if (sgp30_measure_iaq(&sgp30_handle, &co2, &tvoc) == 0)
+-	        {
+-	            if (xSemaphoreTake(sensorDataMutex, pdMS_TO_TICKS(10)) == pdTRUE)
+-	            {
+-	                currentCO2eq = co2;
+-	                currentTVOC  = tvoc;
+-	                xSemaphoreGive(sensorDataMutex);
+-	            }
+-	        }*/
+-	        /* --- 1. Read SGP30 (NO mutex) --- */
+-	        if (sgp30_measure_iaq(&sgp30_handle, &co2, &tvoc) == 0)
+-	        {
+-	        	currentCO2eq = co2;
+-				currentTVOC  = tvoc;
+-			}
+-
+-	            /* --- 2. Update warm-up timer --- */
+-	            if (sgp30_seconds < 30)
+-	                sgp30_seconds++;
+-
+-	            if (sgp30_seconds >= 15)
+-	                sgp30_ready = 1;
+-
+-	            /*while (xQueueReceive(pmsRxQueue, &rx, 0) == pdPASS)
+-	            	            {
+-	            	                PMS5003_ParseByte(rx);   // or your parse function
+-	            	            }*/
+-
+-
+-	        // --- Read Other sensors (mutex protected)WITHOUT blocking ---
+-	        if (xSemaphoreTake(sensorDataMutex, pdMS_TO_TICKS(50)) == pdTRUE)
+-	        {
+-	            t = Read_HTS221_Temperature();
+-	            h = Read_HTS221_Humidity();
+-	            p = Read_LPS22HB_Pressure();
+-
+-	            // ✅ Update globals ONLY if valid
+-	            if (!isnan(t)) currentTemperature = t;
+-	            if (!isnan(h)) currentHumidity    = h;
+-	            if (!isnan(p)) currentPressure    = p;
+-
+-
+-	            static uint8_t pms_counter = 0;
+-
+-	            /* PMS every 5 seconds */
+-	            pms_counter++;
+-	            if (pms_counter >= 5)   // every 5 seconds
+-	            {
+-	                pms_counter = 0;
+-	                if (PMS_read(&pms) == PMS_OK)
+-	                {
+-	                    currentPM2_5 = pms.PM2_5_atmospheric;
+-	                    currentPM10  = pms.PM10_atmospheric;
+-	                }
+-	            }
+-	            /* ---- Air Quality Evaluation using PM2.5 LED2 ---- */
+-
+-	            /*if (currentPM2_5 <= PM25_GOOD_MAX)
+-	            {
+-	                // GOOD air → LED OFF
+-	                HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_RESET);
+-	            }
+-	            else if (currentPM2_5 <= PM25_MODERATE_MAX)
+-	            {
+-	                // MODERATE air → LED ON (steady)
+-	                HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_SET);
+-	            }
+-	            else
+-	            {
+-	                // POOR air → LED BLINK
+-	                HAL_GPIO_TogglePin(LED2_GPIO_Port, LED2_Pin);
+-	            }*/
+-	            /* ---- Air Quality Evaluation using AQI Index LED2 ---- */
+-
+-	            uint16_t aqi = Calculate_AQI();
+-
+-	            if (aqi <= 50)
+-	            {
+-	                // GOOD → LED OFF (green implied)
+-	                HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_RESET);
+-	            }
+-	            else if (aqi <= 100)
+-	            {
+-	                // MODERATE → slow blink (yellow)
+-	                HAL_GPIO_TogglePin(LED2_GPIO_Port, LED2_Pin);
+-	                vTaskDelay(pdMS_TO_TICKS(500));
+-	            }
+-	            else
+-	            {
+-	                // UNHEALTHY → fast blink (red)
+-	                HAL_GPIO_TogglePin(LED2_GPIO_Port, LED2_Pin);
+-	                vTaskDelay(pdMS_TO_TICKS(50));
+-
+-	            }
+-
+-
+-
+-
+-	            /*if (!isnan(t)) currentTemperature = t;
+-	            if (!isnan(h)) currentHumidity    = 55.5;
+-	            if (!isnan(p)) currentPressure    = 1012.3;
+-	            currentTVOC  = 120;
+-	            currentCO2eq = 450;*/
+-
+-	            xSemaphoreGive(sensorDataMutex);
+-	        }
++    }
++    TickType_t start = xTaskGetTickCount(), last_pm = start;
++    TickType_t wake = start;
++    uint8_t warm = 0, have_pm = 0, first = 1;
++    for (;;) {
++        uint16_t co2 = 0, tvoc = 0;
++        uint8_t gas_ok = gas_init_ok &&
++            sgp30_measure_iaq(&sgp30_handle, &co2, &tvoc) == 0;
++        float t = Read_HTS221_Temperature();
++        float h = Read_HTS221_Humidity();
++        float p = Read_LPS22HB_Pressure();
++        TickType_t now = xTaskGetTickCount();
++        if (first || (TickType_t)(now - last_pm) >= pdMS_TO_TICKS(5000)) {
++            first = 0;
++            last_pm = now;
++            have_pm = pm_init_ok && PMS_read(&pms) == PMS_OK;
++        }
++        now = xTaskGetTickCount();
++        if ((TickType_t)(now - start) >= pdMS_TO_TICKS(15000)) warm = 1;
++        uint8_t usable = warm && gas_ok && have_pm &&
++            (TickType_t)(now - last_pm) < pdMS_TO_TICKS(6000);
++        uint16_t score = 0;
++        if (xSemaphoreTake(sensorDataMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
++            currentTemperature = t;
++            currentHumidity = h;
++            currentPressure = p;
++            currentCO2eq = co2;
++            currentTVOC = tvoc;
++            sgp30_ready = warm && gas_ok;
++            pm_valid = have_pm && (TickType_t)(now - last_pm) < pdMS_TO_TICKS(6000);
++            if (have_pm) {
++                currentPM2_5 = pms.PM2_5_atmospheric;
++                currentPM10 = pms.PM10_atmospheric;
++            }
++            sample_tick = now;
++            sample_valid = 1;
++            if (usable) score = Calculate_AQI();
++            xSemaphoreGive(sensorDataMutex);
++        } else usable = 0;
+ 
+-	        vTaskDelay(pdMS_TO_TICKS(1000));
+-	    }
++        if (!usable || score <= 50)
++            HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_RESET);
++        else if (score > 100)
++            HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_SET);
++        else
++            HAL_GPIO_TogglePin(LED2_GPIO_Port, LED2_Pin);
++        if ((TickType_t)(xTaskGetTickCount() - wake) >= pdMS_TO_TICKS(1000))
++            wake = xTaskGetTickCount();
++        vTaskDelayUntil(&wake, pdMS_TO_TICKS(1000));
++    }
+ 	}
+ 
+ 
+@@ -2000,7 +1930,8 @@
+ {
+     char buffer[64];
+     float temp, hum, pres;
+-    uint16_t tvoc, co2, pm25, pm10;
++    uint16_t tvoc, co2, pm25, aqi;
++    uint8_t gas_ok, pm_ok;
+ 
+     ST7735_FillScreen(ST7735_BLACK);
+     ST7735_DrawString(0, 0, "AirQualityMonitor",
+@@ -2008,17 +1939,23 @@
+ 
+     for (;;)
+     {
+-        if (xSemaphoreTake(sensorDataMutex, pdMS_TO_TICKS(50)) == pdTRUE)
+-        {
+-            temp = currentTemperature;
+-            hum  = currentHumidity;
+-            pres = currentPressure;
+-            tvoc = currentTVOC;
+-            co2  = currentCO2eq;
+-            pm25 = currentPM2_5;
+-            pm10 = currentPM10;
+-            xSemaphoreGive(sensorDataMutex);
++        if (xSemaphoreTake(sensorDataMutex, pdMS_TO_TICKS(50)) != pdTRUE) {
++            vTaskDelay(pdMS_TO_TICKS(100));
++            continue;
+         }
++        uint8_t fresh = sample_valid &&
++            (TickType_t)(xTaskGetTickCount() - sample_tick) < pdMS_TO_TICKS(3000);
++        temp = currentTemperature;
++        hum = currentHumidity;
++        pres = currentPressure;
++        tvoc = currentTVOC;
++        co2 = currentCO2eq;
++        pm25 = currentPM2_5;
++        gas_ok = fresh && sgp30_ready;
++        pm_ok = fresh && pm_valid;
++        aqi = Calculate_AQI();
++        xSemaphoreGive(sensorDataMutex);
++        if (!fresh) temp = hum = pres = NAN;
+ 
+         sprintf(buffer, "Temp: %.1f C   ", temp);
+         ST7735_DrawString(0, 12, buffer, Font_7x10, ST7735_WHITE, ST7735_BLACK);
+@@ -2029,10 +1966,10 @@
+         sprintf(buffer, "Pres: %.1f hPa   ", pres);
+         ST7735_DrawString(0, 36, buffer, Font_7x10, ST7735_WHITE, ST7735_BLACK);
+ 
+-        if (!sgp30_ready)
++        if (!gas_ok)
+         {
+             ST7735_DrawString(0, 60,
+-                "SGP30 warming up   ",
++                "Gas unavailable   ",
+                 Font_7x10,
+                 ST7735_WHITE,
+                 ST7735_BLACK);
+@@ -2049,30 +1986,27 @@
+             ST7735_DrawString(0, 60, buffer,
+                 Font_7x10, ST7735_WHITE, ST7735_BLACK);
+ 
+-            sprintf(buffer, "CO2 : %u ppm   ", co2);
++            sprintf(buffer, "eCO2: %u ppm   ", co2);
+             ST7735_DrawString(0, 72, buffer,
+                 Font_7x10, ST7735_WHITE, ST7735_BLACK);
+         }
+ 
+         // Optional PMS display (enable once PMS is stable)
+ 
+-         snprintf(buffer, sizeof(buffer), "PM2.5: %u ug/m3 ", pm25);
+-         ST7735_DrawString(0, 84, buffer,Font_7x10, ST7735_WHITE, ST7735_BLACK);
+-
+-         char buf[32];
+-         uint16_t aqi = Calculate_AQI();
+-
+-         sprintf(buf, "AQI: %u", aqi);
+-         ST7735_DrawString(0, 96, buf, Font_7x10, ST7735_WHITE, ST7735_BLACK);
+-
+-         if (aqi <= 50)
+-             ST7735_DrawString(0, 108, "GOOD", Font_7x10, ST7735_GREEN, ST7735_BLACK);
+-         else if (aqi <= 100)
+-             ST7735_DrawString(0, 108, "MODERATE", Font_7x10, ST7735_YELLOW, ST7735_BLACK);
+-         else
+-             ST7735_DrawString(0, 108, "UNHEALTHY", Font_7x10, ST7735_RED, ST7735_BLACK);
+-
+-
++        if (pm_ok) snprintf(buffer, sizeof buffer, "PM2.5: %u ug/m3   ", pm25);
++        else strcpy(buffer, "PM2.5: --         ");
++        ST7735_DrawString(0, 84, buffer, Font_7x10, ST7735_WHITE, ST7735_BLACK);
++        if (gas_ok && pm_ok) snprintf(buffer, sizeof buffer, "Index: %u   ", aqi);
++        else strcpy(buffer, "Index: --   ");
++        ST7735_DrawString(0, 96, buffer, Font_7x10, ST7735_WHITE, ST7735_BLACK);
++        if (!gas_ok || !pm_ok)
++            ST7735_DrawString(0, 108, "WAITING  ", Font_7x10, ST7735_WHITE, ST7735_BLACK);
++        else if (aqi <= 50)
++            ST7735_DrawString(0, 108, "GOOD     ", Font_7x10, ST7735_GREEN, ST7735_BLACK);
++        else if (aqi <= 100)
++            ST7735_DrawString(0, 108, "MODERATE ", Font_7x10, ST7735_YELLOW, ST7735_BLACK);
++        else
++            ST7735_DrawString(0, 108, "UNHEALTHY", Font_7x10, ST7735_RED, ST7735_BLACK);
+ 
+         vTaskDelay(pdMS_TO_TICKS(2000));
+     }
